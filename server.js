@@ -536,6 +536,7 @@ function createServer() {
     const sinceParam = parsedUrl.searchParams.get('since');
     const since = sinceParam !== null ? (Number(sinceParam) || 0) : null;
 
+    try { socket.setNoDelay(true); } catch {}
     wss.handleUpgrade(request, socket, head, ws => {
       wss.emit('connection', ws, request, { roomId, role, clientId, since });
     });
@@ -644,7 +645,7 @@ function createServer() {
       ws.isAlive = false;
       ws.ping();
     }
-  }, 30000);
+  }, 15000);
   heartbeat.unref();
 
   const originalClose = server.close.bind(server);
