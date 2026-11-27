@@ -123,18 +123,168 @@ function createServer() {
     const host = req.headers.host || 'localhost';
     const parsedUrl = new URL(req.url, `http://${host}`);
 
-    if (req.method === 'GET' && parsedUrl.pathname === '/health') {
+    if (req.method === 'GET' && (parsedUrl.pathname === '/' || parsedUrl.pathname === '/health')) {
       let activeRooms = 0;
+      let connectedClients = 0;
       for (const room of rooms.values()) {
         if (room.clients.size > 0 || room.events.length > 0) {
           activeRooms++;
         }
+        connectedClients += room.clients.size;
       }
+      const uptime = Math.floor(process.uptime());
+      const accept = req.headers.accept || '';
+
+      if (parsedUrl.pathname === '/' && accept.includes('text/html')) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>NotiPago Familiar — Servidor Relay E2EE</title>
+  <style>
+    :root { --bg:#130D17; --card:#211627; --border:#382742; --primary:#742384; --accent:#00E5C9; --text:#F7F5F9; --sub:#B6AEC0; }
+    body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); padding:24px; }
+    .wrap { max-width:640px; margin:0 auto; }
+    .card { background:var(--card); border:1.5px solid var(--border); border-radius:18px; padding:22px; margin-bottom:16px; }
+    .pill { display:inline-block; background:#00A86B; color:#fff; font-weight:700; padding:6px 14px; border-radius:99px; font-size:14px; }
+    h1 { margin:12px 0 4px; font-size:24px; }
+    p { color:var(--sub); margin:4px 0 14px; font-size:14px; }
+    .stats { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; margin-top:14px; }
+    .stat { background:rgba(255,255,255,0.04); padding:12px; border-radius:12px; text-align:center; }
+    .stat b { display:block; font-size:22px; color:var(--accent); }
+    label { display:block; font-size:13px; color:var(--sub); margin-top:12px; margin-bottom:4px; }
+    input, select { width:100%; box-sizing:border-box; padding:11px 12px; border-radius:10px; border:1px solid var(--border); background:#170E1C; color:#fff; font-size:15px; }
+    button { margin-top:14px; width:100%; padding:13px; border:0; border-radius:12px; background:var(--accent); color:#062925; font-weight:700; font-size:15px; cursor:pointer; }
+    .log { margin-top:12px; font-family:monospace; font-size:13px; background:#0d0810; padding:12px; border-radius:10px; color:#2EE59D; white-space:pre-wrap; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <span class="pill">● SERVIDOR RELAY EN LÍNEA (OK)</span>
+      <h1>NotiPago Familiar — Relay E2EE</h1>
+      <p>Transporte Zero-Knowledge cifrado con AES-256-GCM para alertas de Yape y Banca Móvil BCP.</p>
+      <div class="stats">
+        <div class="stat"><b id="stOk">ACTIVO</b><span>Estado</span></div>
+        <div class="stat"><b id="stRooms">${activeRooms}</b><span>Salas Activas</span></div>
+        <div class="stat"><b id="stPeers">${connectedClients}</b><span>Celulares Conectados</span></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2 style="margin:0 0 4px;font-size:18px;">Simulador Web E2EE → Enviar Pago de Prueba al Celular</h2>
+      <p>Ingresa la misma Clave Secreta Familiar configurada en la app Android para enviar un abono cifrado en vivo.</p>
+      <label>Clave Secreta Familiar (mín. 6 caracteres)</label>
+      <input id="secret" type="password" placeholder="Ej. familia2026" />
+      <div id="roomPreview" style="font-family:monospace;font-size:12px;color:var(--accent);margin-top:6px;">Sala: (escribe tu clave)</div>
+      <label>Canal de Pago</label>
+      <select id="source">
+        <option value="YAPE">Abono Yape (con código de 3 dígitos)</option>
+        <option value="BCP">Transferencia Banca Móvil BCP</option>
+      </select>
+      <label>Nombre del Remitente</label>
+      <input id="sender" type="text" value="JUAN CARLOS PEREZ" />
+      <label>Monto (S/)</label>
+      <input id="amount" type="number" step="0.50" value="45.50" />
+      <button id="btnSend">Cifrar (AES-256-GCM) y Enviar al Celular</button>
+      <div id="out" class="log">Esperando prueba...</div>
+    </div>
+  </div>
+  <script>
+    const enc = new TextEncoder();
+    function toHex(buf) { return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2,'0')).join(''); }
+    function toB64(buf) { return btoa(String.fromCharCode(...new Uint8Array(buf))); }
+    async function sha256(str) { return crypto.subtle.digest('SHA-256', enc.encode(str)); }
+    async function deriveRoomId(secret) {
+      const h = await sha256('notipago-room:' + secret.trim());
+      return toHex(h).slice(0, 24);
+    }
+    document.getElementById('secret').addEventListener('input', async (e) => {
+      const v = e.target.value.trim();
+      document.getElementById('roomPreview').textContent = v.length >= 6
+        ? 'Sala Cifrada: #' + (await deriveRoomId(v)).slice(0, 10)
+        : 'Ingresa al menos 6 caracteres';
+    });
+    document.getElementById('btnSend').addEventListener('click', async () => {
+      const out = document.getElementById('out');
+      const secret = document.getElementById('secret').value.trim();
+      if (secret.length < 6) { out.textContent = 'Error: La Clave Familiar debe tener al menos 6 caracteres.'; return; }
+      try {
+        const roomId = await deriveRoomId(secret);
+        const salt = await sha256('notipago-salt:' + roomId);
+        const baseKey = await crypto.subtle.importKey('raw', enc.encode(secret), 'PBKDF2', false, ['deriveKey']);
+        const aesKey = await crypto.subtle.deriveKey(
+          { name: 'PBKDF2', salt, iterations: 65536, hash: 'SHA-256' },
+          baseKey,
+          { name: 'AES-GCM', length: 256 },
+          false,
+          ['encrypt']
+        );
+        const src = document.getElementById('source').value;
+        const sender = document.getElementById('sender').value.trim() || 'CLIENTE PRUEBA';
+        const amount = parseFloat(document.getElementById('amount').value) || 25.0;
+        const code = src === 'YAPE' ? String(Math.floor(100 + Math.random() * 900)) : null;
+        const eventId = crypto.randomUUID();
+        const timestamp = Date.now();
+        const pkg = src === 'YAPE' ? 'com.bcp.innovacxion.yapeapp' : 'com.bcp.bank.bcp';
+        const hashRaw = pkg + '|' + sender + '|' + amount.toFixed(2) + '|S/|' + (code || '') + '|' + timestamp;
+        const contentHash = toHex(await sha256(hashRaw));
+        const eventObj = {
+          id: eventId,
+          source: src,
+          packageName: pkg,
+          senderName: sender,
+          amount: amount,
+          currency: 'S/',
+          securityCode: code,
+          operationType: src === 'YAPE' ? 'YAPE_RECIBIDO' : 'TRANSFERENCIA_BCP',
+          sanitizedMessage: src === 'YAPE'
+            ? 'Yape! ' + sender + ' te envió un pago por S/ ' + amount.toFixed(2) + '. El cód. de seguridad es: ' + code
+            : 'Recibiste una transferencia de ' + sender + ' por S/ ' + amount.toFixed(2),
+          timestamp: timestamp,
+          contentHash: contentHash,
+          isSimulated: true
+        };
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const aad = enc.encode(roomId + '|' + eventId);
+        const cipherBuf = await crypto.subtle.encrypt(
+          { name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 },
+          aesKey,
+          enc.encode(JSON.stringify(eventObj))
+        );
+        const envelope = {
+          type: 'encrypted_event',
+          roomId,
+          eventId,
+          timestamp,
+          iv: toB64(iv),
+          ciphertext: toB64(cipherBuf)
+        };
+        const resp = await fetch('/api/events', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(envelope)
+        });
+        const resJson = await resp.json();
+        out.textContent = 'Enviado con éxito a Sala #' + roomId.slice(0,10) + '\\nEntregado en vivo a: ' + resJson.deliveredTo + ' celular(es) conectado(s) (y guardado en cola 24h).';
+      } catch (err) {
+        out.textContent = 'Error: ' + err.message;
+      }
+    });
+  </script>
+</body>
+</html>`);
+        return;
+      }
+
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         ok: true,
-        uptime: Math.floor(process.uptime()),
-        activeRooms
+        service: 'NotiPago Familiar Relay E2EE',
+        uptime,
+        activeRooms,
+        connectedClients
       }));
       return;
     }
