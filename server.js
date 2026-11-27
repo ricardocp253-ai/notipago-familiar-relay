@@ -189,11 +189,17 @@ function createServer() {
       </div>
     </div>
     <div class="card">
-      <h2 style="margin:0 0 4px;font-size:18px;">Simulador Web E2EE → Verificar Sala y Enviar Pago al Celular</h2>
-      <p>Escribe tu Clave Secreta Familiar para ver en tiempo real cuántos celulares hay en tu sala cifrada y enviarles un pago de prueba.</p>
-      <label>Clave Secreta Familiar (la misma que pusiste en los 2 celulares)</label>
-      <input id="secret" type="password" placeholder="Escribe tu clave familiar..." />
-      <div id="roomPreview" style="font-family:monospace;font-size:13px;color:var(--accent);margin-top:6px;">Sala: (escribe tu clave para detectar tus celulares)</div>
+      <h2 style="margin:0 0 4px;font-size:18px;">1. Visor Receptor en Vivo (Simula el Samsung A9 de tu Papá en tu PC)</h2>
+      <p>Escribe aquí la misma <b>Clave Secreta Familiar</b> de tu celular. Cuando a tu celular (en modo <b>EMISOR</b>) le llegue un Yape real (o toques <i>+ Pago Prueba</i> en el celular), aparecerá aquí al instante y tu PC lo leerá en voz alta.</p>
+      <label>Clave Secreta Familiar (la misma configurada en tu celular EMISOR)</label>
+      <input id="secret" type="password" placeholder="Escribe tu clave familiar para escuchar a tu celular..." />
+      <div id="roomPreview" style="font-family:monospace;font-size:13px;color:var(--accent);margin-top:6px;">Sala: (escribe tu clave para activar el Receptor en tu PC)</div>
+      <div id="out" class="log">Escribe arriba tu Clave Secreta Familiar para conectar el Receptor Virtual...</div>
+      <div id="liveFeed" style="margin-top:14px;"></div>
+    </div>
+    <div class="card">
+      <h2 style="margin:0 0 4px;font-size:18px;">2. Enviar Pago de Prueba (PC → Celular)</h2>
+      <p>También puedes enviar un pago simulado en sentido inverso (desde esta web hacia tu celular).</p>
       <label>Canal de Pago</label>
       <select id="source">
         <option value="YAPE">Abono Yape (con código de 3 dígitos)</option>
@@ -203,8 +209,7 @@ function createServer() {
       <input id="sender" type="text" value="JUAN CARLOS PEREZ" />
       <label>Monto (S/)</label>
       <input id="amount" type="number" step="0.50" value="45.50" />
-      <button id="btnSend">Cifrar (AES-256-GCM) y Enviar a los Celulares</button>
-      <div id="out" class="log">Escribe arriba tu Clave Secreta Familiar para conectar el radar de tu sala...</div>
+      <button id="btnSend">Cifrar (AES-256-GCM) y Enviar a la Sala</button>
     </div>
   </div>
   <script>
@@ -220,10 +225,70 @@ function createServer() {
     }
     function toHex(buf) { return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2,'0')).join(''); }
     function toB64(buf) { return btoa(String.fromCharCode(...new Uint8Array(buf))); }
+    function fromB64(str) {
+      const bin = atob(str);
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      return arr;
+    }
     async function sha256(str) { return crypto.subtle.digest('SHA-256', enc.encode(str)); }
     async function deriveRoomId(secret) {
       const h = await sha256('notipago-room:' + secret.trim());
       return toHex(h).slice(0, 24);
+    }
+    async function deriveAesKey(secret, roomId) {
+      const salt = await sha256('notipago-salt:' + roomId);
+      const baseKey = await crypto.subtle.importKey('raw', enc.encode(secret.trim()), 'PBKDF2', false, ['deriveKey']);
+      return crypto.subtle.deriveKey(
+        { name: 'PBKDF2', salt, iterations: 65536, hash: 'SHA-256' },
+        baseKey,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['encrypt', 'decrypt']
+      );
+    }
+    const seenEventIds = new Set();
+    async function decryptAndRenderEnvelope(envelope) {
+      if (!envelope || envelope.type !== 'encrypted_event' || seenEventIds.has(envelope.eventId)) return;
+      const secret = document.getElementById('secret').value.trim();
+      if (secret.length < 6) return;
+      try {
+        const key = await deriveAesKey(secret, envelope.roomId);
+        const iv = fromB64(envelope.iv);
+        const cipherBytes = fromB64(envelope.ciphertext);
+        const aad = enc.encode(envelope.roomId + '|' + envelope.eventId);
+        const plainBuf = await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 },
+          key,
+          cipherBytes
+        );
+        const evt = JSON.parse(new TextDecoder().decode(plainBuf));
+        seenEventIds.add(envelope.eventId);
+        const feed = document.getElementById('liveFeed');
+        const timeStr = new Date(evt.timestamp || Date.now()).toLocaleTimeString();
+        const codeBadge = evt.securityCode
+          ? '<span style="background:#123833;color:#4EFAEB;padding:4px 10px;border-radius:99px;font-family:monospace;font-weight:700;font-size:13px;">CÓD: ' + evt.securityCode + '</span>'
+          : '';
+        const cardHtml = '<div style="background:#170E1C;border:1.5px solid #00E5C9;border-radius:14px;padding:14px;margin-top:10px;display:flex;justify-content:space-between;align-items:center;">' +
+          '<div><div style="font-weight:700;font-size:17px;color:#fff;">' + evt.senderName + '</div>' +
+          '<div style="color:#B6AEC0;font-size:13px;margin-top:2px;">' + evt.source + ' • ' + timeStr + (evt.isSimulated ? ' (Prueba)' : ' (Notificación Real)') + '</div>' +
+          '<div style="color:#9CA3AF;font-size:12px;margin-top:3px;">' + (evt.sanitizedMessage || '') + '</div></div>' +
+          '<div style="text-align:right;"><div style="color:#2EE59D;font-weight:700;font-size:22px;">+ ' + (evt.currency || 'S/') + ' ' + Number(evt.amount).toFixed(2) + '</div>' +
+          '<div style="margin-top:6px;">' + codeBadge + '</div></div></div>';
+        feed.insertAdjacentHTML('afterbegin', cardHtml);
+        document.getElementById('out').textContent = '🔔 ¡PAGO RECIBIDO DESDE TU CELULAR! (' + timeStr + ')\\n' +
+          evt.senderName + ' → + ' + (evt.currency || 'S/') + ' ' + Number(evt.amount).toFixed(2);
+        if ('speechSynthesis' in window) {
+          const msg = new SpeechSynthesisUtterance(
+            'Pago ' + evt.source + ' recibido de ' + evt.senderName + ' por ' + Number(evt.amount).toFixed(2) + ' soles' +
+            (evt.securityCode ? '. Código ' + evt.securityCode.split('').join(' ') : '')
+          );
+          msg.lang = 'es-PE';
+          window.speechSynthesis.speak(msg);
+        }
+      } catch (e) {
+        console.error('Error descifrando:', e);
+      }
     }
 
     async function refreshServerHealth() {
@@ -248,10 +313,10 @@ function createServer() {
         document.getElementById('stPeers').textContent = '0';
         return;
       }
-      const wsUrl = toWsBase(getBaseUrl()) + '/ws?roomId=' + roomId + '&role=WEB_MONITOR&clientId=web-dashboard';
+      const wsUrl = toWsBase(getBaseUrl()) + '/ws?roomId=' + roomId + '&role=WEB_MONITOR&clientId=web-dashboard&since=' + (Date.now() - 3600000);
       const out = document.getElementById('out');
       monitorWs = new WebSocket(wsUrl);
-      monitorWs.onmessage = (evt) => {
+      monitorWs.onmessage = async (evt) => {
         try {
           const msg = JSON.parse(evt.data);
           if (typeof msg.peersOnline === 'number') {
@@ -259,8 +324,15 @@ function createServer() {
               ? msg.phonePeers
               : Math.max(0, msg.peersOnline - 1);
             document.getElementById('stPeers').textContent = String(phonesCount);
-            out.textContent = 'Radar conectado a Sala #' + roomId.slice(0, 10) + ' en ' + getBaseUrl() +
-              '\\nCelulares reales conectados en esta sala: ' + phonesCount;
+            out.textContent = '🟢 Receptor Web Activo en Sala #' + roomId.slice(0, 10) + ' (' + getBaseUrl() + ')' +
+              '\\nCelulares conectados en tu sala: ' + phonesCount + ' (Esperando notificaciones de tu celular EMISOR...)';
+          }
+          if (msg.type === 'encrypted_event') {
+            await decryptAndRenderEnvelope(msg);
+          } else if (msg.type === 'sync_batch' && Array.isArray(msg.events)) {
+            for (const item of msg.events) {
+              await decryptAndRenderEnvelope(item);
+            }
           }
         } catch {}
       };
