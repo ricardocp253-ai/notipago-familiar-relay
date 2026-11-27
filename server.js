@@ -163,21 +163,26 @@ function createServer() {
 <body>
   <div class="wrap">
     <div class="card">
-      <span class="pill">● SERVIDOR RELAY EN LÍNEA (OK)</span>
-      <h1>NotiPago Familiar — Relay E2EE</h1>
-      <p>Transporte Zero-Knowledge cifrado con AES-256-GCM para alertas de Yape y Banca Móvil BCP.</p>
+      <span class="pill" id="statusBadge">● CONECTADO A RENDER CLOUD + LOCAL</span>
+      <h1>NotiPago Familiar — Panel de Control E2EE</h1>
+      <p>Tus celulares usan por defecto el servidor en la nube (<b>https://notipago-familiar-relay.onrender.com</b>). Este panel monitorea y envía pruebas directamente a tu sala en la nube y en red local.</p>
+      <label>Servidor Destino donde están conectados tus celulares</label>
+      <select id="targetServer">
+        <option value="https://notipago-familiar-relay.onrender.com" selected>Nube Render (https://notipago-familiar-relay.onrender.com) — Por defecto en el APK</option>
+        <option value="">Servidor Local PC (http://192.168.18.5:8787)</option>
+      </select>
       <div class="stats">
-        <div class="stat"><b id="stOk">ACTIVO</b><span>Estado</span></div>
-        <div class="stat"><b id="stRooms">${activeRooms}</b><span>Salas Activas</span></div>
-        <div class="stat"><b id="stPeers">${connectedClients}</b><span>Celulares Conectados</span></div>
+        <div class="stat"><b id="stOk">EN LÍNEA</b><span>Estado Servidor</span></div>
+        <div class="stat"><b id="stRooms">...</b><span>Salas Activas</span></div>
+        <div class="stat"><b id="stPeers">0</b><span>Celulares en tu Sala</span></div>
       </div>
     </div>
     <div class="card">
-      <h2 style="margin:0 0 4px;font-size:18px;">Simulador Web E2EE → Enviar Pago de Prueba al Celular</h2>
-      <p>Ingresa la misma Clave Secreta Familiar configurada en la app Android para enviar un abono cifrado en vivo.</p>
-      <label>Clave Secreta Familiar (mín. 6 caracteres)</label>
-      <input id="secret" type="password" placeholder="Ej. familia2026" />
-      <div id="roomPreview" style="font-family:monospace;font-size:12px;color:var(--accent);margin-top:6px;">Sala: (escribe tu clave)</div>
+      <h2 style="margin:0 0 4px;font-size:18px;">Simulador Web E2EE → Verificar Sala y Enviar Pago al Celular</h2>
+      <p>Escribe tu Clave Secreta Familiar para ver en tiempo real cuántos celulares hay en tu sala cifrada y enviarles un pago de prueba.</p>
+      <label>Clave Secreta Familiar (la misma que pusiste en los 2 celulares)</label>
+      <input id="secret" type="password" placeholder="Escribe tu clave familiar..." />
+      <div id="roomPreview" style="font-family:monospace;font-size:13px;color:var(--accent);margin-top:6px;">Sala: (escribe tu clave para detectar tus celulares)</div>
       <label>Canal de Pago</label>
       <select id="source">
         <option value="YAPE">Abono Yape (con código de 3 dígitos)</option>
@@ -187,12 +192,21 @@ function createServer() {
       <input id="sender" type="text" value="JUAN CARLOS PEREZ" />
       <label>Monto (S/)</label>
       <input id="amount" type="number" step="0.50" value="45.50" />
-      <button id="btnSend">Cifrar (AES-256-GCM) y Enviar al Celular</button>
-      <div id="out" class="log">Esperando prueba...</div>
+      <button id="btnSend">Cifrar (AES-256-GCM) y Enviar a los Celulares</button>
+      <div id="out" class="log">Escribe arriba tu Clave Secreta Familiar para conectar el radar de tu sala...</div>
     </div>
   </div>
   <script>
     const enc = new TextEncoder();
+    let monitorWs = null;
+    let currentRoomId = null;
+
+    function getBaseUrl() {
+      return document.getElementById('targetServer').value || window.location.origin;
+    }
+    function toWsBase(httpBase) {
+      return httpBase.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
+    }
     function toHex(buf) { return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2,'0')).join(''); }
     function toB64(buf) { return btoa(String.fromCharCode(...new Uint8Array(buf))); }
     async function sha256(str) { return crypto.subtle.digest('SHA-256', enc.encode(str)); }
@@ -200,12 +214,63 @@ function createServer() {
       const h = await sha256('notipago-room:' + secret.trim());
       return toHex(h).slice(0, 24);
     }
+
+    async function refreshServerHealth() {
+      try {
+        const res = await fetch(getBaseUrl() + '/health');
+        const data = await res.json();
+        document.getElementById('stOk').textContent = data.ok ? 'ONLINE' : 'ERROR';
+        document.getElementById('stRooms').textContent = data.activeRooms ?? 0;
+      } catch (e) {
+        document.getElementById('stOk').textContent = 'OFFLINE';
+      }
+    }
+    setInterval(refreshServerHealth, 4000);
+    refreshServerHealth();
+
+    function connectRoomMonitor(roomId) {
+      if (monitorWs) {
+        try { monitorWs.close(); } catch {}
+        monitorWs = null;
+      }
+      if (!roomId) {
+        document.getElementById('stPeers').textContent = '0';
+        return;
+      }
+      const wsUrl = toWsBase(getBaseUrl()) + '/ws?roomId=' + roomId + '&role=WEB_MONITOR';
+      const out = document.getElementById('out');
+      monitorWs = new WebSocket(wsUrl);
+      monitorWs.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(evt.data);
+          if (typeof msg.peersOnline === 'number') {
+            const phonesCount = Math.max(0, msg.peersOnline - 1);
+            document.getElementById('stPeers').textContent = String(phonesCount);
+            out.textContent = 'Radar conectado a Sala #' + roomId.slice(0, 10) + ' en ' + getBaseUrl() +
+              '\\nCelulares detectados en vivo en esta sala: ' + phonesCount;
+          }
+        } catch {}
+      };
+    }
+
+    document.getElementById('targetServer').addEventListener('change', () => {
+      refreshServerHealth();
+      if (currentRoomId) connectRoomMonitor(currentRoomId);
+    });
+
     document.getElementById('secret').addEventListener('input', async (e) => {
       const v = e.target.value.trim();
-      document.getElementById('roomPreview').textContent = v.length >= 6
-        ? 'Sala Cifrada: #' + (await deriveRoomId(v)).slice(0, 10)
-        : 'Ingresa al menos 6 caracteres';
+      if (v.length >= 6) {
+        currentRoomId = await deriveRoomId(v);
+        document.getElementById('roomPreview').textContent = 'ID de Sala Cifrada: #' + currentRoomId.slice(0, 10) + ' (Conectando radar...)';
+        connectRoomMonitor(currentRoomId);
+      } else {
+        currentRoomId = null;
+        document.getElementById('roomPreview').textContent = 'Ingresa al menos 6 caracteres';
+        connectRoomMonitor(null);
+      }
     });
+
     document.getElementById('btnSend').addEventListener('click', async () => {
       const out = document.getElementById('out');
       const secret = document.getElementById('secret').value.trim();
@@ -261,13 +326,18 @@ function createServer() {
           iv: toB64(iv),
           ciphertext: toB64(cipherBuf)
         };
-        const resp = await fetch('/api/events', {
+        const target = getBaseUrl();
+        const resp = await fetch(target + '/api/events', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(envelope)
         });
         const resJson = await resp.json();
-        out.textContent = 'Enviado con éxito a Sala #' + roomId.slice(0,10) + '\\nEntregado en vivo a: ' + resJson.deliveredTo + ' celular(es) conectado(s) (y guardado en cola 24h).';
+        const phonesDelivered = monitorWs && monitorWs.readyState === 1
+          ? Math.max(0, (resJson.deliveredTo || 0) - 1)
+          : (resJson.deliveredTo || 0);
+        out.textContent = '✅ Pago cifrado enviado a ' + target + ' (Sala #' + roomId.slice(0,10) + ')\\n' +
+          'Recibido en tiempo real por: ' + phonesDelivered + ' celular(es) conectado(s).';
       } catch (err) {
         out.textContent = 'Error: ' + err.message;
       }
