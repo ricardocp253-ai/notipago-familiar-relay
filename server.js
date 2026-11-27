@@ -87,6 +87,17 @@ function createServer() {
       .map(cleanEnvelope);
   }
 
+  function countPhonePeers(room) {
+    if (!room) return 0;
+    let count = 0;
+    for (const c of room.clients) {
+      if (c.role !== 'WEB_MONITOR' && c.readyState === WebSocket.OPEN) {
+        count++;
+      }
+    }
+    return count;
+  }
+
   function broadcastToRoom(roomId, payload, senderWs = null) {
     const room = rooms.get(roomId);
     if (!room) return 0;
@@ -237,17 +248,19 @@ function createServer() {
         document.getElementById('stPeers').textContent = '0';
         return;
       }
-      const wsUrl = toWsBase(getBaseUrl()) + '/ws?roomId=' + roomId + '&role=WEB_MONITOR';
+      const wsUrl = toWsBase(getBaseUrl()) + '/ws?roomId=' + roomId + '&role=WEB_MONITOR&clientId=web-dashboard';
       const out = document.getElementById('out');
       monitorWs = new WebSocket(wsUrl);
       monitorWs.onmessage = (evt) => {
         try {
           const msg = JSON.parse(evt.data);
           if (typeof msg.peersOnline === 'number') {
-            const phonesCount = Math.max(0, msg.peersOnline - 1);
+            const phonesCount = typeof msg.phonePeers === 'number'
+              ? msg.phonePeers
+              : Math.max(0, msg.peersOnline - 1);
             document.getElementById('stPeers').textContent = String(phonesCount);
             out.textContent = 'Radar conectado a Sala #' + roomId.slice(0, 10) + ' en ' + getBaseUrl() +
-              '\\nCelulares detectados en vivo en esta sala: ' + phonesCount;
+              '\\nCelulares reales conectados en esta sala: ' + phonesCount;
           }
         } catch {}
       };
@@ -258,17 +271,21 @@ function createServer() {
       if (currentRoomId) connectRoomMonitor(currentRoomId);
     });
 
-    document.getElementById('secret').addEventListener('input', async (e) => {
+    let debounceTimer = null;
+    document.getElementById('secret').addEventListener('input', (e) => {
+      clearTimeout(debounceTimer);
       const v = e.target.value.trim();
-      if (v.length >= 6) {
-        currentRoomId = await deriveRoomId(v);
-        document.getElementById('roomPreview').textContent = 'ID de Sala Cifrada: #' + currentRoomId.slice(0, 10) + ' (Conectando radar...)';
-        connectRoomMonitor(currentRoomId);
-      } else {
+      if (v.length < 6) {
         currentRoomId = null;
         document.getElementById('roomPreview').textContent = 'Ingresa al menos 6 caracteres';
         connectRoomMonitor(null);
+        return;
       }
+      debounceTimer = setTimeout(async () => {
+        currentRoomId = await deriveRoomId(v);
+        document.getElementById('roomPreview').textContent = 'ID de Sala Cifrada: #' + currentRoomId.slice(0, 10);
+        connectRoomMonitor(currentRoomId);
+      }, 300);
     });
 
     document.getElementById('btnSend').addEventListener('click', async () => {
@@ -443,26 +460,37 @@ function createServer() {
     }
 
     const role = parsedUrl.searchParams.get('role') || 'RECEPTOR';
+    const clientId = parsedUrl.searchParams.get('clientId') || role;
     const sinceParam = parsedUrl.searchParams.get('since');
     const since = sinceParam !== null ? (Number(sinceParam) || 0) : null;
 
     wss.handleUpgrade(request, socket, head, ws => {
-      wss.emit('connection', ws, request, { roomId, role, since });
+      wss.emit('connection', ws, request, { roomId, role, clientId, since });
     });
   });
 
-  wss.on('connection', (ws, request, { roomId, role, since }) => {
+  wss.on('connection', (ws, request, { roomId, role, clientId, since }) => {
     ws.roomId = roomId;
     ws.role = role;
+    ws.clientId = clientId;
     ws.isAlive = true;
 
     const room = getOrCreateRoom(roomId);
+    // Evitar conexiones fantasma duplicadas del mismo dispositivo o rol
+    for (const existing of [...room.clients]) {
+      if (existing.clientId === clientId || (existing.role === role && role === 'WEB_MONITOR')) {
+        room.clients.delete(existing);
+        try { existing.close(1000, 'Reemplazado por reconexión'); } catch {}
+      }
+    }
     room.clients.add(ws);
+    const phonePeers = countPhonePeers(room);
 
     ws.send(JSON.stringify({
       type: 'connected',
       roomId,
-      peersOnline: room.clients.size
+      peersOnline: phonePeers,
+      phonePeers
     }));
 
     if (since !== null || role === 'RECEPTOR') {
@@ -476,7 +504,8 @@ function createServer() {
 
     broadcastToRoom(roomId, {
       type: 'presence',
-      peersOnline: room.clients.size
+      peersOnline: phonePeers,
+      phonePeers
     }, ws);
 
     ws.on('pong', () => {
@@ -518,9 +547,11 @@ function createServer() {
     ws.on('close', () => {
       room.clients.delete(ws);
       if (room.clients.size > 0) {
+        const phonePeers = countPhonePeers(room);
         broadcastToRoom(roomId, {
           type: 'presence',
-          peersOnline: room.clients.size
+          peersOnline: phonePeers,
+          phonePeers
         });
       } else {
         cleanupEmptyRoom(roomId);
